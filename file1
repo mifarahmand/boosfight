@@ -1,0 +1,1015 @@
+<?php
+/**
+ * Plugin Name: دستیار جامع مدیریتی
+ * Description: افزونه دستیار هوشمند مدیران با ۹ ماژول تخصصی، قابلیت چت ادامه‌دار، ساخت دستیار شخصی، تاریخچه درخواست‌ها، دکمه Magic Fill و مدیریت کامل فیچرها.
+ * Version: 4.0
+ * Author: AI Assistant
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+    exit;
+}
+
+class AI_QA_Plugin {
+
+    private $options_group = 'ai_qa_plugin_settings';
+    private $option_api_key = 'ai_qa_api_key';
+    private $option_api_url = 'ai_qa_api_url';
+    private $option_model = 'ai_qa_model';
+    private $option_allowed_products = 'ai_qa_allowed_products';
+    private $option_schema = 'ai_qa_dynamic_schema';
+
+    public function __construct() {
+        // جداول دیتابیس
+        add_action( 'plugins_loaded', array( $this, 'update_db_check' ) );
+
+        // منوها و تنظیمات
+        add_action( 'admin_menu', array( $this, 'add_admin_menu' ) );
+        add_action( 'admin_init', array( $this, 'register_settings' ) );
+
+        // فرانت اند
+        add_shortcode( 'ai_form', array( $this, 'render_frontend_form' ) );
+        add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_frontend_scripts' ) );
+
+        // اکشن‌های AJAX
+        add_action( 'wp_ajax_ai_qa_submit', array( $this, 'handle_ajax_submission' ) );
+        add_action( 'wp_ajax_nopriv_ai_qa_submit', array( $this, 'handle_ajax_submission' ) );
+        add_action( 'wp_ajax_ai_qa_chat_continue', array( $this, 'handle_chat_continue' ) );
+        add_action( 'wp_ajax_ai_qa_enhance_prompt', array( $this, 'handle_enhance_prompt' ) );
+        add_action( 'wp_ajax_ai_qa_save_custom_assistant', array( $this, 'save_custom_assistant' ) );
+    }
+
+    /**
+     * ایجاد جداول دیتابیس برای تاریخچه و دستیار شخصی
+     */
+    public function update_db_check() {
+        $db_version = '3.0';
+        if ( get_option( 'ai_qa_db_version' ) != $db_version ) {
+            global $wpdb;
+            $charset_collate = $wpdb->get_charset_collate();
+            require_once( ABSPATH . 'wp-admin/includes/upgrade.php' );
+
+            $sql_logs = "CREATE TABLE {$wpdb->prefix}ai_qa_logs (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                user_id bigint(20) NOT NULL,
+                user_query text NOT NULL,
+                ai_response text NOT NULL,
+                created_at datetime DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY  (id)
+            ) $charset_collate;";
+            dbDelta( $sql_logs );
+
+            $sql_assistants = "CREATE TABLE {$wpdb->prefix}ai_qa_assistants (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                user_id bigint(20) NOT NULL,
+                title varchar(255) NOT NULL,
+                role_desc text NOT NULL,
+                questions text NOT NULL,
+                master_prompt text NOT NULL,
+                created_at datetime DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY  (id)
+            ) $charset_collate;";
+            dbDelta( $sql_assistants );
+
+            update_option( 'ai_qa_db_version', $db_version );
+        }
+    }
+
+    /**
+     * ساختار پایه ۹ ماژول اپلیکیشن همراه با داده‌های نمونه برای دکمه Magic Fill
+     */
+    private function get_base_schema() {
+        return array(
+            'hr' => array(
+                'title' => 'منابع انسانی و رفتار',
+                'icon' => '👥',
+                'subtopics' => array(
+                    'screening' => array(
+                        'title' => 'غربالگری و استخدام',
+                        'desc' => 'طراحی مصاحبه و تحلیل رزومه',
+                        'questions' => ['عنوان دقیق شغلی که برای آن استخدام می‌کنید چیست؟', '۳ مهارت سخت (تخصصی) غیرقابل چشم‌پوشی کدامند؟', 'ویژگی‌های رفتاری و نرم مورد نیاز چیست؟', 'بزرگترین چالشی که این فرد در ماه اول روبرو می‌شود چیست؟'],
+                        'sample' => ['مدیر مارکتینگ', 'تسلط به سئو، تبلیغات کلیکی و استراتژی محتوا', 'خلاقیت، قدرت رهبری تیم، حل مسئله سریع', 'بازسازی تیم محتوا و راه‌اندازی کمپین فروش پاییزه'],
+                        'default_prompt' => "شما یک مدیر ارشد منابع انسانی هستید. برای جایگاه «[q1]»، یک چک‌لیست سریع غربالگری رزومه بر اساس مهارت‌های خط قرمز «[q2]» تدوین کن. سپس ۵ سوال مصاحبه رفتاری چالشی طراحی کن که بتواند وجود ویژگی‌های «[q3]» و توانایی حل چالش «[q4]» را در کاندیدا بسنجد."
+                    ),
+                    'onboarding' => array(
+                        'title' => 'آنبوردینگ و آف‌بوردینگ',
+                        'desc' => 'برنامه شروع به کار یا قطع همکاری',
+                        'questions' => ['برنامه برای شروع به کار (آنبوردینگ) است یا قطع همکاری (آف‌بوردینگ)؟', 'جایگاه شغلی فرد چیست؟', 'هدف کلیدی هفته اول (یا دلیل قطع همکاری) چیست؟', 'افراد یا دپارتمان‌های مرتبط با این فرآیند چه کسانی هستند؟'],
+                        'sample' => ['آنبوردینگ', 'کارشناس فروش', 'آشنایی کامل با نرم‌افزار CRM و اسکریپت‌های پاسخگویی به مشتری', 'مدیر فروش مستقیم، دپارتمان منابع انسانی، و واحد IT'],
+                        'default_prompt' => "به عنوان متخصص توسعه سازمانی، یک فرآیند گام‌به‌گام و استاندارد برای «[q1]» کارمندی در جایگاه «[q2]» طراحی کن. با توجه به اینکه تمرکز روی «[q3]» است، سناریو و دیالوگ‌های لازم برای مدیر را بنویس و وظایف دپارتمان‌های «[q4]» را در این فرآیند شفاف کن."
+                    ),
+                    'conflict' => array(
+                        'title' => 'مدیریت تعارضات',
+                        'desc' => 'نگارش متن تذکر یا مدیریت مکالمات',
+                        'questions' => ['نام یا سمت کارمند مورد نظر چیست؟', 'دلیل اصلی ارائه این بازخورد (مثبت یا منفی) دقیقاً چیست؟', 'نتیجه یا رفتار مطلوبی که بعد از این بازخورد انتظار دارید چیست؟', 'لحن مکالمه چگونه باشد؟'],
+                        'sample' => ['سرپرست تیم طراحی (علی)', 'برخورد تند و دستوری با نیروهای جدید در جلسات تیمی', 'انتقال انتقادات به صورت سازنده و ایجاد فضای امن برای تیم', 'قاطع، حرفه‌ای و سازنده'],
+                        'default_prompt' => "یک سناریوی مکالمه یک‌به‌یک با لحن «[q4]» برای ارائه بازخورد به «[q1]» طراحی کن. دلیل این جلسه «[q2]» است و هدف نهایی رسیدن به «[q3]» است. از تکنیک «ساندویچ» استفاده کن و دیالوگ‌های احتمالی مقاومت کارمند و نحوه پاسخ به آن‌ها را پیش‌بینی کن."
+                    )
+                )
+            ),
+            'system' => array(
+                'title' => 'سیستم‌سازی فرآیندها',
+                'icon' => '⚙️',
+                'subtopics' => array(
+                    'sop' => array(
+                        'title' => 'مستندسازی (SOP)',
+                        'desc' => 'تبدیل کار روتین به دستورالعمل گام‌به‌گام',
+                        'questions' => ['نام وظیفه تکراری که می‌خواهید مستند شود چیست؟', 'خروجی و نتیجه نهایی مطلوب این کار چیست؟', 'مراحل انجام کار را خلاصه در چند کلمه بنویسید.', 'رایج‌ترین خطایی که پرسنل در این کار مرتکب می‌شوند چیست؟'],
+                        'sample' => ['تسویه حساب ماهانه فاکتورهای پیمانکاران', 'پرداخت بدون تاخیر و ثبت دقیق اسناد در سیستم حسابداری', 'دریافت فاکتور، بررسی فاکتور، ارجاع به مدیر مالی، پرداخت، بایگانی', 'گم شدن فاکتورهای فیزیکی یا پرداخت بدون امضای مدیر پروژه'],
+                        'default_prompt' => "یک دستورالعمل استاندارد اجرایی (SOP) گام‌به‌گام برای «[q1]» با هدف رسیدن به «[q2]» بنویس. مراحل پایه که باید بسط داده شوند این موارد هستند: [q3]. در یک بخش ویژه راهکارهای پیشگیری از خطای «[q4]» را برجسته کن."
+                    ),
+                    'approval' => array(
+                        'title' => 'طراحی مسیرها',
+                        'desc' => 'ساختاردهی مسیر تایید پروژه‌ها',
+                        'questions' => ['نیاز به طراحی چه مسیر تاییدی دارید؟', 'چه کسانی (سمت‌ها) باید این درخواست را تایید کنند؟', 'خط قرمز شما برای رد شدن اتوماتیک این درخواست چیست؟'],
+                        'sample' => ['مسیر تایید و انتشار محتوای بلاگ', 'کارشناس سئو، ویراستار ارشد، مدیر مارکتینگ', 'داشتن کپی‌برداری (Plagiarism) بالای ۱۰ درصد'],
+                        'default_prompt' => "یک گردش کار (Workflow) بهینه برای فرآیند تایید «[q1]» طراحی کن که از مسیر تاییدکنندگان «[q2]» بگذرد. فلوچارت متنی این فرآیند را ترسیم کن و قانونی وضع کن که درخواست‌های دارای ویژگی «[q3]» خودکار رد شوند."
+                    ),
+                    'bottleneck' => array(
+                        'title' => 'کشف گلوگاه‌ها',
+                        'desc' => 'راهکار چابک‌سازی بخش‌های کُند شرکت',
+                        'questions' => ['نام فرآیندی که در شرکت کُند شده چیست؟', 'کار معمولاً در کدام مرحله یا در دست چه شخصی متوقف می‌شود؟', 'ابزار فعلی انجام این کار چیست؟'],
+                        'sample' => ['پشتیبانی و پاسخگویی به شکایات فنی مشتریان', 'ارجاع تیکت‌های پشتیبانی به تیم برنامه‌نویسی برای بررسی', 'گروه تلگرامی و تماس تلفنی بین واحدها'],
+                        'default_prompt' => "به عنوان مشاور ارشد سیستم‌سازی، فرآیند «[q1]» را که در مرحله «[q2]» دچار گلوگاه می‌شود تحلیل کن. با توجه به اینکه ابزار فعلی کار «[q3]» است، ۳ راهکار عملیاتی چابک‌سازی (شامل تغییر مسیر کار یا اتوماسیون) پیشنهاد بده."
+                    )
+                )
+            ),
+            'strategy' => array(
+                'title' => 'استراتژی و مالی',
+                'icon' => '📈',
+                'subtopics' => array(
+                    'compensation' => array(
+                        'title' => 'مدل‌های جبران خدمات',
+                        'desc' => 'طراحی ساختار حقوق، پورسانت و پاداش',
+                        'questions' => ['عنوان شغلی کارمند چیست و سطح ارشدیت او چقدر است؟', 'استراتژی پرداخت شما چیست؟', 'شاخص اصلی که بر اساس آن پاداش می‌دهید چیست؟', 'سقف پرداختی ماهانه برای این فرد چقدر است؟'],
+                        'sample' => ['کارشناس فروش تلفنی - Mid-level', 'پایه حقوق پایین به همراه پورسانت تصاعدی بالا', 'حجم ریالی فروش موفق و واریزی در پایان ماه', 'حداکثر تا ۵۰ میلیون تومان'],
+                        'default_prompt' => "یک ساختار جبران خدمات انگیزاننده برای جایگاه «[q1]» طراحی کن. استراتژی شرکت بر مبنای «[q2]» است و سقف پرداختی ما «[q4]» است. ساختار پاداش‌دهی پلکانی را دقیقاً بر اساس شاخص «[q3]» فرمول‌بندی کن."
+                    ),
+                    'kpi' => array(
+                        'title' => 'تعریف شاخص‌ها (KPI)',
+                        'desc' => 'تعیین معیارهای سنجش عملکرد جایگاه شغلی',
+                        'questions' => ['جایگاه شغلی یا دپارتمان مورد ارزیابی چیست؟', 'مهم‌ترین هدف و خروجی این جایگاه چیست؟', 'بازه زمانی ارزیابی شما چگونه است؟', 'اشتباه یا خط قرمزی که این فرد نباید مرتکب شود چیست؟'],
+                        'sample' => ['مدیر شبکه‌های اجتماعی (اینستاگرام)', 'افزایش ورودی هدفمند به سایت از طریق لینک‌های اینستاگرام', 'ارزیابی به صورت ماهانه', 'خرید فالوور فیک یا استفاده از محتوای دارای کپی‌رایت'],
+                        'default_prompt' => "۵ شاخص کلیدی عملکرد (KPI) بر اساس چارچوب SMART برای جایگاه «[q1]» تعریف کن که مستقیماً به هدف «[q2]» منجر شوند. بازه سنجش «[q3]» است. یک شاخص منفی برای مانیتور کردن خطای «[q4]» تدوین کن."
+                    ),
+                    'swot' => array(
+                        'title' => 'تحلیل شرایط (SWOT)',
+                        'desc' => 'بررسی ریشه‌ای قبل از اجرای تصمیمات جدید',
+                        'questions' => ['ایده، تغییر یا تصمیم مهمی که می‌خواهید بگیرید چیست؟', 'بزرگترین نقطه قوت یا مزیت شما در این ایده چیست؟', 'بزرگترین ترس، ضعف یا تهدید بیرونی چیست؟'],
+                        'sample' => ['راه‌اندازی شعبه دوم فروشگاه در یک شهر جدید', 'تامین‌کنندگان قوی و قیمت تمام‌شده بسیار رقابتی', 'عدم شناخت دقیق از فرهنگ خرید و رفتار مصرف‌کننده آن شهر'],
+                        'default_prompt' => "یک تحلیل SWOT جامع برای تصمیم «[q1]» انجام بده. نقطه قوت «[q2]» و تهدید «[q3]» را لحاظ کن. سپس استراتژی SO (استفاده از قوت برای فرصت) و استراتژی WT (دفاع در برابر تهدید) را به صورت اجرایی پیشنهاد بده."
+                    )
+                )
+            ),
+            'admin' => array(
+                'title' => 'مکاتبات و ارتباطات',
+                'icon' => '✉️',
+                'subtopics' => array(
+                    'letters' => array(
+                        'title' => 'نامه‌نگاری و اطلاعیه‌ها',
+                        'desc' => 'نگارش نامه‌های رسمی و بخشنامه‌ها',
+                        'questions' => ['گیرنده نامه کیست؟', 'موضوع اصلی نامه چیست؟', 'درخواست دقیق و اکشن نهایی که از گیرنده دارید چیست؟', 'لحن نامه چطور باشد؟'],
+                        'sample' => ['مدیریت شرکت تامین‌کننده کالا', 'درخواست تمدید قرارداد سالانه', 'قرارداد فعلی با همان شرایط پرداخت قبلی برای یک سال دیگر تمدید شود', 'کاملاً رسمی و اداری'],
+                        'default_prompt' => "یک نامه با لحن «[q4]» برای «[q1]» بنویس. موضوع اصلی مکاتبه «[q2]» است. متن باید دارای مقدمه، بدنه شفاف و موخره‌ای باشد که صراحتاً درخواست «[q3]» را طلب کند."
+                    ),
+                    'crisis_email' => array(
+                        'title' => 'مدیریت بحران در ایمیل',
+                        'desc' => 'تولید متن حرفه‌ای برای شرایط حساس',
+                        'questions' => ['بحران پیش‌آمده چیست؟', 'مقصر اصلی یا دلیل پیش‌آمدن این مشکل چه بوده است؟', 'راهکار جبرانی شما برای آرام کردن مخاطب چیست؟', 'گیرنده این ایمیل چه کسی است؟'],
+                        'sample' => ['قطعی ۳ ساعته سرورهای اصلی وب‌سایت', 'اختلال در سیستم دیتاسنتر شرکت میزبان', 'ارائه یک ماه اشتراک رایگان به تمامی کاربران آسیب‌دیده', 'مشتریان و خریداران سرویس'],
+                        'default_prompt' => "یک ایمیل مدیریت بحران حرفه‌ای و آرام‌بخش برای «[q4]» بنویس. موضوع بحران «[q1]» است که به دلیل «[q2]» رخ داده. بدون بهانه‌تراشی عذرخواهی کن و راهکار جبرانی «[q3]» را متقاعدکننده ارائه بده."
+                    ),
+                    'summarizer' => array(
+                        'title' => 'چکیده‌ساز اسناد',
+                        'desc' => 'استخراج سریع وظایف از صورت‌جلسات',
+                        'questions' => ['متن خام صورت‌جلسه یا سند را اینجا کپی کنید:', 'تمرکز خلاصه بیشتر روی چه چیزی باشد؟', 'خروجی در چه قالبی باشد؟'],
+                        'sample' => ['(متن فرضی صورتجلسه)', 'وظایف محول شده به هر شخص و مهلت انجام آن‌ها', 'جدول وظایف به همراه لیست بولت‌دار'],
+                        'default_prompt' => "نقش یک دستیار اجرایی را بازی کن. متن خام ارائه‌شده را تحلیل کن و با تمرکز ویژه بر «[q2]»، یک چکیده کامل در قالب «[q3]» تولید کن.\nمتن: [q1]"
+                    )
+                )
+            ),
+            'sales' => array(
+                'title' => 'مهندسی فروش',
+                'icon' => '🛒',
+                'subtopics' => array(
+                    'hooks' => array(
+                        'title' => 'قلاب‌ها و ایده‌پردازی',
+                        'desc' => 'خلق تیترهای جذاب تبلیغاتی',
+                        'questions' => ['نام محصول یا خدمت شما چیست؟', 'مخاطب هدف شما دقیقاً کیست؟', 'بزرگترین درد یا نیاز این مخاطب چیست؟', 'پلتفرم انتشار تبلیغ کجاست؟'],
+                        'sample' => ['دوره آموزشی مدیریت زمان', 'مدیران میانی و صاحبان کسب‌وکار خرد', 'نداشتن وقت برای استراحت و تفریح با خانواده', 'ریلز اینستاگرام'],
+                        'default_prompt' => "به عنوان یک کپی‌رایتر ارشد، ۱۰ تیتر و قلاب متوقف‌کننده برای پلتفرم «[q4]» بنویس تا محصول «[q1]» را به مخاطب «[q2]» بفروشیم. تیترها باید مستقیماً روی روانشناسی درد «[q3]» دست بگذارند."
+                    ),
+                    'sales_script' => array(
+                        'title' => 'دیالوگ فروش (اسکریپت)',
+                        'desc' => 'طراحی سناریو برای تیم فروش',
+                        'questions' => ['محصولی که می‌فروشید و قیمت حدودی آن چیست؟', 'رایج‌ترین بهانه مشتری برای نخریدن چیست؟', 'مزیت رقابتی اصلی شما چیست؟', 'چه پیشنهاد ویژه‌ای برای بستن فروش دارید؟'],
+                        'sample' => ['نرم‌افزار حسابداری ابری (ماهانه ۵۰۰ هزار تومان)', 'الان وقت ندارم سیستم شرکت رو عوض کنم، دردسر داره', 'انتقال رایگان و یک‌روزه تمام داده‌های قدیمی مشتری به سیستم جدید', 'تخفیف ۲۰ درصدی برای پرداخت سالانه'],
+                        'default_prompt' => "یک اسکریپت فروش طبیعی و بومی برای محصول «[q1]» طراحی کن. سناریویی بنویس که فروشنده بهانه «[q2]» را دور بزند، مزیت «[q3]» را پررنگ کند و با ارائه پیشنهاد «[q4]» معامله را قطعی کند."
+                    ),
+                    'retention' => array(
+                        'title' => 'وفادارسازی و کمپین',
+                        'desc' => 'حفظ مشتریان فعلی',
+                        'questions' => ['میانگین فاصله زمانی بین دو خرید مشتری چقدر است؟', 'چه ارزش افزوده یا هدیه‌ای می‌توانید به مشتری قدیمی بدهید؟', 'کانال ارتباطی فعلی شما چیست؟'],
+                        'sample' => ['حدوداً هر ۲ ماه یکبار', 'ارسال رایگان سفارشات بعدی به همراه یک اشانتیون کوچک', 'پیامک و ایمیل مارکتینگ'],
+                        'default_prompt' => "یک کمپین وفادارسازی مشتریان طراحی کن. چرخه خرید مشتریان ما «[q1]» است، برنامه‌ای تدوین کن که از طریق «[q3]» به آن‌ها یادآوری شود تا خرید مجدد کنند و از اهرم «[q2]» برای افزایش نرخ تبدیل استفاده شود."
+                    )
+                )
+            ),
+            'market' => array(
+                'title' => 'تحلیل بازار',
+                'icon' => '🔍',
+                'subtopics' => array(
+                    'competitor' => array(
+                        'title' => 'آنالیز حرکت رقبا',
+                        'desc' => 'مهندسی معکوس استراتژی رقبا',
+                        'questions' => ['متن کمپین یا پیشنهاد رقیب را اینجا کپی کنید:', 'نام یا جایگاه رقیب در بازار چیست؟', 'به نظر شما هدف پنهان رقیب از این کار چیست؟'],
+                        'sample' => ['ارسال رایگان برای خریدهای بالای ۱ میلیون تومان به مدت محدود', 'رقیب شماره یک ما که بودجه تبلیغاتی بالایی دارد', 'تخلیه انبار از کالاهای قدیمی و جذب نقدینگی سریع'],
+                        'default_prompt' => "متن کمپین رقیب («[q2]») را تحلیل کن: '[q1]'. با فرض اینکه هدف پنهان آن‌ها «[q3]» است، مهندسی معکوس کن و بگو روی چه نقطه ضعفی دست گذاشته‌اند؟ ۳ ایده پاتک بازاریابی برای خنثی کردن آن‌ها بده."
+                    ),
+                    'voc' => array(
+                        'title' => 'تحلیل صدای مشتری',
+                        'desc' => 'استخراج الگو از بازخوردها',
+                        'questions' => ['متن نظرات یا شکایات مشتریان را اینجا کپی کنید:', 'تمرکز روی نقاط قوت باشد یا شکایات؟', 'محصول یا خدمت مورد بحث چیست؟'],
+                        'sample' => ['(نظرات فرضی درباره کیفیت و تاخیر)', 'شکایات و نقاط ضعف اصلی', 'سرویس ارسال غذای رژیمی شرکتی'],
+                        'default_prompt' => "به عنوان تحلیل‌گر داده‌های کیفی، نظرات زیر درباره محصول «[q3]» را بررسی کن. الگوی پنهان را با تمرکز بر «[q2]» استخراج کن و ۳ راهکار عملیاتی برای بهبود وضعیت پیشنهاد بده.\nنظرات: [q1]"
+                    ),
+                    'trends' => array(
+                        'title' => 'پیش‌بینی ترندها',
+                        'desc' => 'جایگاه‌یابی بر اساس الگوهای بازار',
+                        'questions' => ['صنعت یا حوزه فعالیت شما چیست؟', 'ترند جهانی جدیدی که وارد صنعت شما شده چیست؟', 'محدودیت خاص بازار ایران برای این ترند چیست؟'],
+                        'sample' => ['آژانس مسافرتی و توریسم', 'استفاده از هوش مصنوعی برای برنامه‌ریزی سفرهای شخصی‌سازی شده', 'تحریم بودن بسیاری از ابزارها و مشکلات پرداخت ارزی'],
+                        'default_prompt' => "ادغام ترند جهانی «[q2]» در صنعت «[q1]» را تحلیل کن. با توجه به محدودیت‌های بازار ایران نظیر «[q3]»، ۳ ایده بومی‌سازی‌شده برای جایگاه‌یابی برند و خلق خدمت جدید پیشنهاد بده."
+                    )
+                )
+            ),
+            'legal' => array(
+                'title' => 'دستیار حقوقی',
+                'icon' => '⚖️',
+                'subtopics' => array(
+                    'contracts' => array(
+                        'title' => 'کالبدشکافی قراردادها',
+                        'desc' => 'بررسی بندهای مبهم و خطرناک',
+                        'questions' => ['متن قرارداد را اینجا کپی کنید:', 'نقش شما در این قرارداد چیست؟', 'نگرانی اصلی شما در این قرارداد روی چیست؟'],
+                        'sample' => ['(متن فرضی قرارداد طراحی سایت)', 'پیمانکار (طراح سایت)', 'دیرکرد کارفرما در پرداخت اقساط و درخواست‌های خارج از قرارداد'],
+                        'default_prompt' => "قرارداد زیر را کالبدشکافی کن. از زاویه دید منافع «[q2]»، بندهای مبهم یا یک‌طرفه را شناسایی کن، با تمرکز روی نگرانی «[q3]». برای هر بند خطرناک، یک متن جایگزین عادلانه پیشنهاد بده.\nمتن: [q1]"
+                    ),
+                    'labor_law' => array(
+                        'title' => 'مشاور قانون کار',
+                        'desc' => 'راهنمای برخورد قانونی با پرسنل',
+                        'questions' => ['چالش پرسنلی پیش‌آمده چیست؟', 'نوع قرارداد این پرسنل چیست؟', 'هدف شما از اقدام قانونی چیست؟'],
+                        'sample' => ['غیبت‌های مکرر و بدون اطلاع قبلی', 'قرارداد آزمایشی ۳ ماهه', 'اتمام همکاری بدون پرداخت جریمه و بیمه اضافی'],
+                        'default_prompt' => "به عنوان مشاور مسلط به قانون کار، راهنمای برخورد با مشکل «[q1]» برای کارمندی با قرارداد «[q2]» را ارائه بده. قدم‌به‌قدم اقداماتی که کارفرما باید برای رسیدن به هدف «[q3]» و جلوگیری از محکومیت انجام دهد را لیست کن."
+                    ),
+                    'ip' => array(
+                        'title' => 'حفظ مالکیت معنوی',
+                        'desc' => 'محافظت از دارایی‌های کسب‌وکار',
+                        'questions' => ['دارایی ارزشمند شما چیست؟', 'تهدیدی که از آن می‌ترسید چیست؟', 'روش فعلی شما برای حفاظت چیست؟'],
+                        'sample' => ['لیست شماره تماس و اطلاعات مشتریان وفادار', 'سرقت دیتا توسط کارشناسان فروش هنگام استعفا', 'هیچ توافق‌نامه خاصی نداریم، فقط اعتماد شفاهی'],
+                        'default_prompt' => "برای حفاظت از دارایی «[q1]» در برابر تهدید «[q2]» یک پروتکل جامع طراحی کن. روش فعلی ما «[q3]» است؛ نقاط ضعف را بگو و ۵ بند ضروری برای درج در قرارداد عدم افشا (NDA) کارمندان را نگارش کن."
+                    )
+                )
+            ),
+            'challenger' => array(
+                'title' => 'اتاق فکر و چالش‌گر',
+                'icon' => '🧠',
+                'subtopics' => array(
+                    'stress_test' => array(
+                        'title' => 'تست استرس تصمیمات',
+                        'desc' => 'بررسی بی‌رحمانه ایده‌های مدیر',
+                        'questions' => ['ایده یا محصول جدیدی که می‌خواهید لانچ کنید چیست؟', 'دلیل اصلی شما برای موفقیت این ایده چیست؟', 'خودتان فکر می‌کنید پرریسک‌ترین بخش ایده کجاست؟'],
+                        'sample' => ['فروش اشتراک ماهانه برای قهوه با ارسال رایگان', 'راحتی مشتری و قیمت تمام‌شده پایین‌تر در بلندمدت', 'لجستیک و هزینه بالای پیک برای ارسال هرروزه'],
+                        'default_prompt' => "نقش «وکیل مدافع شیطان» را بی‌رحمانه بازی کن. ایده «[q1]» که ادعا می‌شود به دلیل «[q2]» موفق خواهد شد را زیر سوال ببر. باگ‌های منطقی آن را پیدا کن، مخصوصاً روی «[q3]» مانور بده و ۳ سناریوی محتمل برای شکست آن ترسیم کن."
+                    ),
+                    'challenging_meeting' => array(
+                        'title' => 'سناریوی جلسات چالشی',
+                        'desc' => 'مدیریت جلسات سخت و پرتنش',
+                        'questions' => ['موضوع اصلی این جلسه سخت چیست؟', 'مخالفان یا افراد سرسخت در این جلسه چه کسانی هستند؟', 'قوی‌ترین استدلال یا حمله آن‌ها چه خواهد بود؟', 'هدف نهایی شما از این جلسه چیست؟'],
+                        'sample' => ['کاهش پورسانت تیم فروش به دلیل هزینه‌های شرکت', 'کارشناسان ارشد فروش', 'اگر پورسانت کم شود انگیزه ما از بین می‌رود و می‌رویم', 'مجاب کردن آن‌ها به پذیرش ساختار جدید در ازای دریافت لیدهای آماده'],
+                        'default_prompt' => "یک سناریوی مذاکره برای جلسه «[q1]» طراحی کن. با توجه به حضور مخالفانی نظیر «[q2]» که استدلالشان «[q3]» است، دیالوگ‌های خلع‌سلاح‌کننده ارائه بده تا مدیر بتواند کنترل را در دست گرفته و به خروجی «[q4]» برسد."
+                    ),
+                    'reverse_brainstorm' => array(
+                        'title' => 'طوفان فکری معکوس',
+                        'desc' => 'یافتن راهکار برای مشکلات مزمن',
+                        'questions' => ['مشکل مزمنی که در شرکت دارید و حل نمی‌شود چیست؟', 'چه راه‌حل‌هایی قبلاً تست شده و شکست خورده‌اند؟', 'کدام بخش از سیستم بیشترین آسیب را از این مشکل دیده است؟'],
+                        'sample' => ['بی‌نظمی در ساعات ورود و خروج پرسنل', 'ثبت با دستگاه انگشت‌نگاری و جریمه مالی تاخیر', 'بخش پشتیبانی مشتریان در ساعات اولیه صبح'],
+                        'default_prompt' => "از تکنیک حل مسئله «طوفان فکری معکوس» استفاده کن. به جای حل مشکل «[q1]»، ۵ ایده بده که چگونه این مشکل را در بخش «[q3]» فاجعه‌بارتر کنیم! سپس، هر یک از این فجایع را معکوس کرده و به راهکاری خلاقانه تبدیل کن (بدون تکرار راه‌حل‌های سوخته: [q2])."
+                    )
+                )
+            ),
+            'coaching' => array(
+                'title' => 'کوچینگ و انرژی',
+                'icon' => '🌱',
+                'subtopics' => array(
+                    'venting' => array(
+                        'title' => 'سنگ صبور و تخلیه روانی',
+                        'desc' => 'فضای امن برای بیان چالش ذهنی',
+                        'questions' => ['احساس غالب شما در این لحظه چیست؟', 'دلیل اصلی و ریشه‌ای این احساس چیست؟', 'در این موضوع، چه چیزی در کنترل شماست و چه چیزی خارج از کنترل؟'],
+                        'sample' => ['به شدت کلافه و ناامید', 'تغییر قوانین دولتی که باعث توقف پروژه ۶ ماهه ما شد', 'فقط نحوه واکنش من و استراتژی تغییر مسیر در کنترلم است، قانون دست من نیست'],
+                        'default_prompt' => "نقش یک کوچ توسعه فردی همدل را بازی کن. من به عنوان مدیر احساس «[q1]» دارم چون «[q2]». با چارچوب رواقی‌گری و منطق پذیرش چیزهایی که «[q3]»، یک تحلیل روان‌شناختی به من بده و تنها یک «اقدام خرد» برای بازگشت به تعادل ذهنی پیشنهاد کن."
+                    ),
+                    'burnout' => array(
+                        'title' => 'مدیریت فرسودگی (Burnout)',
+                        'desc' => 'حفظ آرامش در بحران‌ها',
+                        'questions' => ['در حال حاضر روزانه چند ساعت کار می‌کنید؟', 'چه فعالیتی را به خاطر فشار کار ترک کرده‌اید؟', 'بزرگترین مانع شما برای استراحت کردن چیست؟'],
+                        'sample' => ['روزی ۱۴ ساعت', 'باشگاه رفتن و کتاب خواندن', 'احساس عذاب وجدان که اگر کار نکنم شرکت عقب می‌افتد'],
+                        'default_prompt' => "من به عنوان مدیر با میانگین «[q1]» کار در روز، در لبه فرسودگی شغلی هستم. مانع من برای استراحت «[q3]» است. یک برنامه بازیابی انرژی مینیمال (حداکثر ۱۵ دقیقه‌ای) طراحی کن تا بتوانم بدون عذاب وجدان، فعالیت «[q2]» را به روتین برگردانم."
+                    ),
+                    'imposter' => array(
+                        'title' => 'مقابله با سندرم ایمپاستر',
+                        'desc' => 'غلبه بر احساس عدم کفایت',
+                        'questions' => ['موفقیتی که اخیراً کسب کردید اما فکر می‌کنید شانسی بوده چیست؟', 'صدای درونیِ منتقد شما دقیقاً به شما چه می‌گوید؟', 'چه مدرک واقعی وجود دارد که شما زحمت کشیده‌اید؟'],
+                        'sample' => ['جذب یک سرمایه‌گذار بزرگ برای استارتاپ', 'می‌گوید سرمایه‌گذار گول حرف‌هایت را خورده و به زودی می‌فهمد هیچی نیستی', '۶ ماه روی بیزینس پلن کار کردم و تمام اعداد واقعی هستند'],
+                        'default_prompt' => "من اخیراً موفقیت «[q1]» را کسب کرده‌ام اما صدای درونم می‌گوید: «[q2]». با استفاده از تکنیک‌های رفتاردرمانی شناختی (CBT)، این خطای شناختی را بازسازی کن و با توجه به مدرکِ «[q3]»، تمرینی بده تا ارزش واقعی خودم را بپذیرم."
+                    )
+                )
+            )
+        );
+    }
+
+    private function get_app_schema() {
+        $schema = get_option( $this->option_schema );
+        if ( empty( $schema ) || ! is_array( $schema ) ) {
+            return $this->get_base_schema();
+        }
+        return $schema;
+    }
+
+    public function add_admin_menu() {
+        add_menu_page( 'دستیار جامع مدیریتی', 'دستیار مدیریتی', 'manage_options', 'ai-qa-settings', array( $this, 'render_admin_page' ), 'dashicons-rest-api', 30 );
+    }
+
+    public function register_settings() {
+        register_setting( $this->options_group, $this->option_api_key );
+        register_setting( $this->options_group, $this->option_api_url );
+        register_setting( $this->options_group, $this->option_model );
+        register_setting( $this->options_group, $this->option_allowed_products );
+        register_setting( $this->options_group, $this->option_schema, array('type' => 'array') );
+    }
+
+    public function render_admin_page() {
+        $active_tab = isset( $_GET['tab'] ) ? sanitize_text_field( $_GET['tab'] ) : 'settings';
+        ?>
+        <div class="wrap" dir="rtl" style="font-family: Tahoma, Arial, sans-serif;">
+            <h1>دستیار جامع مدیریتی (هوش مصنوعی)</h1>
+            
+            <h2 class="nav-tab-wrapper">
+                <a href="?page=ai-qa-settings&tab=settings" class="nav-tab <?php echo $active_tab == 'settings' ? 'nav-tab-active' : ''; ?>">تنظیمات اصلی</a>
+                <a href="?page=ai-qa-settings&tab=features" class="nav-tab <?php echo $active_tab == 'features' ? 'nav-tab-active' : ''; ?>">مدیریت فیچرها</a>
+                <a href="?page=ai-qa-settings&tab=history" class="nav-tab <?php echo $active_tab == 'history' ? 'nav-tab-active' : ''; ?>">تاریخچه و لاگ‌ها</a>
+            </h2>
+
+            <?php if ( $active_tab == 'settings' ) : ?>
+                <form method="post" action="options.php">
+                    <?php settings_fields( $this->options_group ); ?>
+                    <table class="form-table">
+                        <tr valign="top">
+                            <th scope="row"><label>کلید API:</label></th>
+                            <td><input type="text" name="<?php echo esc_attr($this->option_api_key); ?>" value="<?php echo esc_attr(get_option($this->option_api_key)); ?>" class="regular-text" dir="ltr" /></td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row"><label>آدرس پایه API:</label></th>
+                            <td><input type="text" name="<?php echo esc_attr($this->option_api_url); ?>" value="<?php echo esc_attr(get_option($this->option_api_url, 'https://api.metisai.ir/openai/v1/chat/completions')); ?>" class="regular-text" dir="ltr" /></td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row"><label>مدل (Model):</label></th>
+                            <td><input type="text" name="<?php echo esc_attr($this->option_model); ?>" value="<?php echo esc_attr(get_option($this->option_model, 'gpt-4o-mini')); ?>" class="regular-text" dir="ltr" /></td>
+                        </tr>
+                        <tr valign="top">
+                            <th scope="row"><label>آیدی محصولات مجاز (ووکامرس):</label></th>
+                            <td>
+                                <input type="text" name="<?php echo esc_attr($this->option_allowed_products); ?>" value="<?php echo esc_attr(get_option($this->option_allowed_products)); ?>" class="regular-text" dir="ltr" />
+                                <p class="description">آیدی محصولات مجاز با کاما. در صورت خالی بودن برای همه باز است.</p>
+                            </td>
+                        </tr>
+                    </table>
+                    <?php submit_button('ذخیره تنظیمات'); ?>
+                </form>
+
+            <?php elseif ( $active_tab == 'features' ) : 
+                $schema = $this->get_app_schema();
+                $base = $this->get_base_schema();
+            ?>
+                <p>در این بخش می‌توانید عناوین، توضیحات و پرامپت‌ها را ویرایش کنید یا فیچرهای بی‌استفاده را حذف کنید. برای بازنشانی روی دکمه پیش‌فرض کلیک کنید.</p>
+                <form method="post" action="options.php">
+                    <?php settings_fields( $this->options_group ); ?>
+                    <div id="schema-builder">
+                        <?php foreach ( $schema as $cat_key => $cat_data ) : ?>
+                            <div class="schema-cat" style="background:#fff; border:1px solid #ccd0d4; padding:20px; margin-bottom:20px; border-radius:8px;">
+                                <div style="display:flex; gap:15px; margin-bottom:15px; border-bottom:1px solid #eee; padding-bottom:15px;">
+                                    <input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][icon]" value="<?php echo esc_attr($cat_data['icon']); ?>" style="width:50px; text-align:center;">
+                                    <input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][title]" value="<?php echo esc_attr($cat_data['title']); ?>" class="regular-text">
+                                    <button type="button" class="button button-link-delete" onclick="this.closest('.schema-cat').remove()">حذف این دسته‌بندی</button>
+                                </div>
+                                <div class="schema-subs">
+                                    <?php if(isset($cat_data['subtopics'])) foreach ( $cat_data['subtopics'] as $sub_key => $sub_data ) : 
+                                        $def_prompt = isset($base[$cat_key]['subtopics'][$sub_key]['default_prompt']) ? $base[$cat_key]['subtopics'][$sub_key]['default_prompt'] : '';
+                                    ?>
+                                        <div class="schema-sub" style="background:#f8fafc; border:1px solid #e2e8f0; padding:15px; margin-bottom:10px; border-radius:6px; position:relative;">
+                                            <button type="button" style="position:absolute; left:10px; top:10px; color:#dc3232; background:none; border:none; cursor:pointer;" onclick="this.closest('.schema-sub').remove()">✖ حذف فیچر</button>
+                                            <div style="display:flex; gap:15px; margin-bottom:10px;">
+                                                <div style="flex:1;"><label>عنوان:</label><br><input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][subtopics][<?php echo $sub_key; ?>][title]" value="<?php echo esc_attr($sub_data['title']); ?>" style="width:100%;"></div>
+                                                <div style="flex:2;"><label>توضیح کوتاه:</label><br><input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][subtopics][<?php echo $sub_key; ?>][desc]" value="<?php echo esc_attr($sub_data['desc']); ?>" style="width:100%;"></div>
+                                            </div>
+                                            <div style="margin-bottom:10px;">
+                                                <label>سوالات (با سمی‌کالن ; جدا شوند):</label><br>
+                                                <input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][subtopics][<?php echo $sub_key; ?>][questions]" value="<?php echo esc_attr(implode(';', (array)$sub_data['questions'])); ?>" style="width:100%;" dir="rtl">
+                                            </div>
+                                            <div style="margin-bottom:10px;">
+                                                <label>داده‌های نمونه برای Magic Fill (با سمی‌کالن ; جدا شوند):</label><br>
+                                                <input type="text" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][subtopics][<?php echo $sub_key; ?>][sample]" value="<?php echo isset($sub_data['sample']) ? esc_attr(implode(';', (array)$sub_data['sample'])) : ''; ?>" style="width:100%;" dir="rtl">
+                                            </div>
+                                            <div>
+                                                <div style="display:flex; justify-content:space-between;">
+                                                    <label>مستر پرامپت:</label>
+                                                    <button type="button" class="button button-small" onclick="document.getElementById('prompt_<?php echo $cat_key.'_'.$sub_key; ?>').value = this.getAttribute('data-def') " data-def="<?php echo esc_attr($def_prompt); ?>">↺ بازنشانی پیش‌فرض</button>
+                                                </div>
+                                                <textarea id="prompt_<?php echo $cat_key.'_'.$sub_key; ?>" name="<?php echo $this->option_schema; ?>[<?php echo $cat_key; ?>][subtopics][<?php echo $sub_key; ?>][default_prompt]" rows="3" style="width:100%; margin-top:5px;" dir="rtl"><?php echo esc_textarea($sub_data['default_prompt']); ?></textarea>
+                                            </div>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                    <?php submit_button('ذخیره تمام تغییرات'); ?>
+                </form>
+
+            <?php elseif ( $active_tab == 'history' ) : 
+                global $wpdb;
+                $logs = $wpdb->get_results("SELECT * FROM {$wpdb->prefix}ai_qa_logs ORDER BY id DESC LIMIT 50");
+                $assistants = $wpdb->get_results("SELECT * FROM {$wpdb->prefix}ai_qa_assistants ORDER BY id DESC LIMIT 50");
+            ?>
+                <h3>۵۰ لاگ چت اخیر</h3>
+                <table class="wp-list-table widefat fixed striped">
+                    <thead><tr><th>شناسه کاربر</th><th>پرسش / پرامپت نهایی</th><th>پاسخ هوش مصنوعی</th><th>تاریخ</th></tr></thead>
+                    <tbody>
+                        <?php if($logs) foreach($logs as $log): ?>
+                            <tr>
+                                <td style="width:8%;"><?php echo esc_html($log->user_id); ?></td>
+                                <td style="width:30%; font-size:12px;"><?php echo nl2br(esc_html(mb_strimwidth($log->user_query, 0, 150, '...'))); ?></td>
+                                <td style="font-size:12px;"><?php echo nl2br(esc_html(mb_strimwidth($log->ai_response, 0, 250, '...'))); ?></td>
+                                <td style="width:15%; direction:ltr; text-align:right;"><?php echo esc_html($log->created_at); ?></td>
+                            </tr>
+                        <?php endforeach; else echo '<tr><td colspan="4">لاگی یافت نشد.</td></tr>'; ?>
+                    </tbody>
+                </table>
+
+                <h3 style="margin-top:40px;">دستیارهای شخصی ساخته شده توسط کاربران</h3>
+                <table class="wp-list-table widefat fixed striped">
+                    <thead><tr><th>کاربر</th><th>نام دستیار</th><th>نقش/توضیح</th><th>تاریخ</th></tr></thead>
+                    <tbody>
+                        <?php if($assistants) foreach($assistants as $ast): ?>
+                            <tr>
+                                <td><?php echo esc_html($ast->user_id); ?></td>
+                                <td><?php echo esc_html($ast->title); ?></td>
+                                <td><?php echo esc_html($ast->role_desc); ?></td>
+                                <td style="direction:ltr; text-align:right;"><?php echo esc_html($ast->created_at); ?></td>
+                            </tr>
+                        <?php endforeach; else echo '<tr><td colspan="4">دستیاری یافت نشد.</td></tr>'; ?>
+                    </tbody>
+                </table>
+            <?php endif; ?>
+        </div>
+        <?php
+    }
+
+    private function has_user_purchased_plan() {
+        $allowed_ids_string = get_option( $this->option_allowed_products, '' );
+        if ( empty( trim( $allowed_ids_string ) ) ) return true;
+        if ( ! is_user_logged_in() ) return false;
+        $current_user = wp_get_current_user();
+        $allowed_ids = array_map( 'trim', explode( ',', $allowed_ids_string ) );
+        foreach ( $allowed_ids as $product_id ) {
+            if ( empty( $product_id ) ) continue;
+            if ( function_exists( 'wcs_user_has_subscription' ) && wcs_user_has_subscription( $current_user->ID, $product_id, array( 'active', 'pending-cancel' ) ) ) return true;
+            if ( function_exists( 'wc_customer_bought_product' ) && wc_customer_bought_product( $current_user->user_email, $current_user->ID, $product_id ) ) return true;
+        }
+        return false;
+    }
+
+    public function enqueue_frontend_scripts() {
+        wp_register_script( 'ai-qa-script', false );
+        wp_enqueue_script( 'ai-qa-script' );
+        
+        $schema = $this->get_app_schema();
+        // Convert comma/semicolon strings back to arrays for JS
+        foreach($schema as &$cat){
+            if(isset($cat['subtopics'])) foreach($cat['subtopics'] as &$sub){
+                if(is_string($sub['questions'])) $sub['questions'] = array_filter(array_map('trim', explode(';', $sub['questions'])));
+                if(isset($sub['sample']) && is_string($sub['sample'])) $sub['sample'] = array_filter(array_map('trim', explode(';', $sub['sample'])));
+            }
+        }
+        
+        // Fetch user's custom assistants
+        $custom_assistants = [];
+        if(is_user_logged_in()) {
+            global $wpdb;
+            $res = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$wpdb->prefix}ai_qa_assistants WHERE user_id = %d", get_current_user_id()), ARRAY_A);
+            if($res) {
+                foreach($res as $r) {
+                    $custom_assistants['ast_'.$r['id']] = array(
+                        'title' => $r['title'],
+                        'desc' => $r['role_desc'],
+                        'questions' => array_filter(array_map('trim', explode(';', $r['questions']))),
+                        'default_prompt' => $r['master_prompt']
+                    );
+                }
+            }
+        }
+
+        $css = "
+        .ai-dash-wrap { max-width: 900px; margin: 0 auto; font-family: Tahoma, Arial, sans-serif; background: #f8fafc; border-radius: 16px; box-shadow: 0 4px 20px rgba(0,0,0,0.05); padding: 25px; box-sizing: border-box; color: #334155;}
+        .ai-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 25px; border-bottom: 2px solid #e2e8f0; padding-bottom: 15px; justify-content:center;}
+        .ai-tab { padding: 10px 12px; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; cursor: pointer; font-weight: bold; transition: all 0.2s; font-size: 18px; text-align: center; }
+        .ai-tab.active { background: #3b82f6; color: #fff; border-color: #3b82f6; }
+        .ai-subtopics { display: none; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 15px; }
+        .ai-subtopics.active { display: grid; }
+        .ai-card { background: #fff; padding: 20px; border-radius: 12px; border: 1px solid #e2e8f0; cursor: pointer; transition: 0.2s; }
+        .ai-card:hover { border-color: #3b82f6; box-shadow: 0 4px 10px rgba(59,130,246,0.1); transform: translateY(-2px);}
+        .ai-card h4 { margin: 0 0 8px 0; color: #1e293b; font-size: 15px; }
+        .ai-card p { margin: 0; color: #64748b; font-size: 12px; line-height: 1.5; }
+        .ai-form-area { display: none; background: #fff; padding: 25px; border-radius: 16px; border: 1px solid #e2e8f0; box-shadow: 0 4px 15px rgba(0,0,0,0.02);}
+        .ai-form-area.active { display: block; }
+        .ai-header-controls { display:flex; justify-content:space-between; align-items:center; margin-bottom: 20px; }
+        .ai-back-btn { background: transparent; border: 1px solid #cbd5e1; padding: 8px 15px; border-radius: 8px; cursor: pointer; font-weight: bold; color: #475569; transition:0.2s;}
+        .ai-back-btn:hover { background: #f1f5f9; }
+        .ai-magic-btn { background: #f59e0b; color: #fff; border: none; padding: 8px 15px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight:bold; transition:0.2s;}
+        .ai-magic-btn:hover { background: #d97706; }
+        .ai-input-group { margin-bottom: 18px; }
+        .ai-input-group label { display: block; margin-bottom: 8px; font-weight: bold; color: #1e293b; font-size: 14px; }
+        .ai-input-group input, .ai-input-group textarea { width: 100%; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-family: inherit; font-size: 14px; box-sizing: border-box; background:#f8fafc; transition:0.2s;}
+        .ai-input-group input:focus { outline:none; border-color:#3b82f6; background:#fff;}
+        .ai-submit-btn { background: #10b981; color: white; border: none; padding: 14px; border-radius: 8px; cursor: pointer; font-weight: bold; width: 100%; font-size: 16px; margin-top: 10px; transition:0.2s;}
+        .ai-submit-btn:hover { background: #059669; }
+        .ai-submit-btn:disabled { background: #94a3b8; cursor: not-allowed; }
+        /* Chat UI */
+        .ai-chat-container { display:none; flex-direction:column; background:#fff; border-radius:16px; border:1px solid #e2e8f0; overflow:hidden;}
+        .ai-chat-container.active { display:flex; }
+        .ai-chat-box { padding:20px; max-height:500px; overflow-y:auto; display:flex; flex-direction:column; gap:15px; background:#f8fafc; border-bottom:1px solid #e2e8f0;}
+        .ai-msg { padding:15px; border-radius:12px; max-width:85%; line-height:1.7; position:relative; font-size:14px;}
+        .ai-msg.user { display: none; background:#e0f2fe; color:#0369a1; align-self:flex-start; border-bottom-left-radius:0; }
+        .ai-msg.bot { background:#fff; color:#1e293b; align-self:flex-end; border-bottom-right-radius:0; border:1px solid #cbd5e1; box-shadow:0 2px 4px rgba(0,0,0,0.02);}
+        .ai-copy-btn { position:absolute; top:8px; left:8px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:4px; font-size:11px; cursor:pointer; padding:3px 8px; color:#475569;}
+        .ai-copy-btn:hover { background:#e2e8f0; }
+        .ai-chat-controls { padding:15px; background:#fff; display:flex; gap:10px; align-items:center;}
+        .ai-chat-controls textarea { flex:1; border-radius:8px; border:1px solid #cbd5e1; padding:12px; font-family:inherit; resize:none; font-size:14px; outline:none;}
+        .ai-chat-controls textarea:focus { border-color:#3b82f6;}
+        .ai-action-btn { border:none; border-radius:8px; padding:0 20px; cursor:pointer; font-weight:bold; height:45px; transition:0.2s; color:#fff;}
+        .ai-btn-enhance { background:#8b5cf6; display:flex; align-items:center; gap:5px; font-size:12px;}
+        .ai-btn-enhance:hover { background:#7c3aed;}
+        .ai-btn-send { background:#3b82f6; }
+        .ai-btn-send:hover { background:#2563eb;}
+        .ai-btn-send:disabled { background:#94a3b8; cursor:not-allowed;}
+        .loader { border: 3px solid #f3f3f3; border-radius: 50%; border-top: 3px solid #3b82f6; width: 24px; height: 24px; animation: spin 1s linear infinite; margin: 0 auto; display:none;}
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        ";
+        wp_add_inline_style( 'wp-block-library', $css );
+
+        $script = "
+        document.addEventListener('DOMContentLoaded', function() {
+            var schema = " . json_encode($schema) . ";
+            var customAssistants = " . json_encode($custom_assistants) . ";
+            if(Object.keys(customAssistants).length > 0) {
+                schema['custom'] = { title: 'دستیارهای من', icon: '👤', subtopics: customAssistants };
+            }
+            
+            // Add Create Custom tab
+            schema['create_new'] = { title: '➕ ساخت دستیار شخصی', icon: '', isAction: true };
+
+            var tabsContainer = document.getElementById('ai-tabs');
+            var subtopicsContainer = document.getElementById('ai-subtopics-container');
+            var formArea = document.getElementById('ai-form-area');
+            var dynamicForm = document.getElementById('ai-dynamic-form');
+            var chatContainer = document.getElementById('ai-chat-container');
+            var chatBox = document.getElementById('ai-chat-box');
+            var chatInput = document.getElementById('ai-chat-input');
+            
+            var activeCat = Object.keys(schema)[0];
+            var chatHistory = [];
+            var currentMasterPrompt = '';
+
+            // Render Tabs
+            function buildTabs() {
+                tabsContainer.innerHTML = '';
+                Object.keys(schema).forEach(function(catKey) {
+                    var btn = document.createElement('div');
+                    btn.className = 'ai-tab ' + (catKey === activeCat ? 'active' : '');
+                    btn.innerHTML = schema[catKey].icon + ' ' + schema[catKey].title;
+                    btn.onclick = function() {
+                        if(schema[catKey].isAction) {
+                            openCreateAssistantForm();
+                            document.querySelectorAll('.ai-tab').forEach(e => e.classList.remove('active'));
+                            btn.classList.add('active');
+                            return;
+                        }
+                        document.querySelectorAll('.ai-tab').forEach(e => e.classList.remove('active'));
+                        btn.classList.add('active');
+                        renderSubtopics(catKey);
+                    };
+                    tabsContainer.appendChild(btn);
+                });
+            }
+            buildTabs();
+
+            function renderSubtopics(catKey) {
+                formArea.classList.remove('active');
+                chatContainer.classList.remove('active');
+                subtopicsContainer.innerHTML = '';
+                subtopicsContainer.classList.add('active');
+                
+                var subs = schema[catKey].subtopics;
+                if(subs) {
+                    Object.keys(subs).forEach(function(subKey) {
+                        var card = document.createElement('div');
+                        card.className = 'ai-card';
+                        card.innerHTML = '<h4>' + subs[subKey].title + '</h4><p>' + subs[subKey].desc + '</p>';
+                        card.onclick = function() { openForm(catKey, subKey); };
+                        subtopicsContainer.appendChild(card);
+                    });
+                }
+            }
+
+            function openForm(catKey, subKey) {
+                subtopicsContainer.classList.remove('active');
+                formArea.classList.add('active');
+                var subData = schema[catKey].subtopics[subKey];
+                
+                var html = '<div class=\"ai-header-controls\">';
+                html += '<button type=\"button\" id=\"ai-back-btn\" class=\"ai-back-btn\">← بازگشت به منوها</button>';
+                if(subData.sample && subData.sample.length > 0) {
+                    html += '<button type=\"button\" id=\"ai-magic-btn\" class=\"ai-magic-btn\">✨ مثال بزن (Magic Fill)</button>';
+                }
+                html += '</div>';
+                html += '<h3 style=\"margin-top:0;\">' + subData.title + '</h3>';
+                html += '<p style=\"color:#64748b; font-size:13px; margin-bottom:20px;\">برای دریافت بهترین خروجی، لطفا به سوالات زیر پاسخ دهید:</p>';
+
+                if(subData.questions) {
+                    subData.questions.forEach(function(q, index) {
+                        html += '<div class=\"ai-input-group\">';
+                        html += '<label>' + q + '</label>';
+                        if(q.includes('کپی') || q.length > 50) {
+                            html += '<textarea id=\"ai_q_' + (index+1) + '\" rows=\"3\" required></textarea>';
+                        } else {
+                            html += '<input type=\"text\" id=\"ai_q_' + (index+1) + '\" required>';
+                        }
+                        html += '</div>';
+                    });
+                }
+                
+                html += '<input type=\"hidden\" id=\"ai_current_cat\" value=\"' + catKey + '\">';
+                html += '<input type=\"hidden\" id=\"ai_current_sub\" value=\"' + subKey + '\">';
+                html += '<button type=\"submit\" class=\"ai-submit-btn\" id=\"ai-submit-btn\">ارسال به هوش مصنوعی ⚡</button>';
+                
+                dynamicForm.innerHTML = html;
+                
+                document.getElementById('ai-back-btn').onclick = function() {
+                    formArea.classList.remove('active');
+                    subtopicsContainer.classList.add('active');
+                };
+
+                var magicBtn = document.getElementById('ai-magic-btn');
+                if(magicBtn) {
+                    magicBtn.onclick = function() {
+                        subData.sample.forEach(function(val, idx) {
+                            var field = document.getElementById('ai_q_' + (idx+1));
+                            if(field) field.value = val;
+                        });
+                    };
+                }
+            }
+
+            // فرم ساخت دستیار
+            function openCreateAssistantForm() {
+                subtopicsContainer.classList.remove('active');
+                chatContainer.classList.remove('active');
+                formArea.classList.add('active');
+                
+                var html = '<div class=\"ai-header-controls\">';
+                html += '<button type=\"button\" id=\"ai-back-btn\" class=\"ai-back-btn\">← انصراف</button>';
+                html += '</div>';
+                html += '<h3 style=\"margin-top:0;\">ساخت دستیار هوشمند شخصی</h3>';
+                html += '<p style=\"color:#64748b; font-size:13px; margin-bottom:20px;\">دستیار اختصاصی خود را بر اساس نیازتان طراحی کنید تا همیشه در دسترس باشد.</p>';
+
+                html += '<div class=\"ai-input-group\"><label>نام دستیار (مثلاً: تحلیل‌گر رقبا):</label><input type=\"text\" id=\"ca_title\" required></div>';
+                html += '<div class=\"ai-input-group\"><label>توضیح کوتاه کاربرد:</label><input type=\"text\" id=\"ca_desc\" required></div>';
+                html += '<div class=\"ai-input-group\"><label>سوالات/فیلدهای دریافتی (با علامت ; جدا کنید):</label><input type=\"text\" id=\"ca_qs\" placeholder=\"نام رقیب;آدرس سایت رقیب\" required></div>';
+                html += '<div class=\"ai-input-group\"><label>مستر پرامپت (دستور اصلی به هوش مصنوعی):</label><p style=\"font-size:11px; margin-top:0;\">از [q1], [q2] و... برای جاگذاری جواب سوالات بالا استفاده کنید.</p><textarea id=\"ca_prompt\" rows=\"4\" required></textarea></div>';
+                html += '<button type=\"button\" class=\"ai-submit-btn\" id=\"ai-save-ca-btn\">ذخیره و ساخت دستیار 💾</button>';
+                
+                dynamicForm.innerHTML = html;
+                
+                document.getElementById('ai-back-btn').onclick = function() {
+                    formArea.classList.remove('active');
+                    subtopicsContainer.classList.add('active');
+                };
+
+                document.getElementById('ai-save-ca-btn').onclick = function() {
+                    var btn = this; btn.disabled = true; btn.innerText = 'در حال ذخیره...';
+                    var formData = new FormData();
+                    formData.append('action', 'ai_qa_save_custom_assistant');
+                    formData.append('security', ai_qa_ajax.nonce);
+                    formData.append('title', document.getElementById('ca_title').value);
+                    formData.append('desc', document.getElementById('ca_desc').value);
+                    formData.append('qs', document.getElementById('ca_qs').value);
+                    formData.append('prompt', document.getElementById('ca_prompt').value);
+
+                    fetch(ai_qa_ajax.ajaxurl, { method: 'POST', body: formData })
+                    .then(r => r.json()).then(data => {
+                        if(data.success) { alert('دستیار با موفقیت ساخته شد! صفحه را رفرش کنید.'); location.reload(); }
+                        else { alert(data.data); btn.disabled = false; btn.innerText = 'ذخیره و ساخت دستیار 💾'; }
+                    });
+                };
+            }
+
+            // ارسال فرم اصلی و شروع چت
+            dynamicForm.onsubmit = function(e) {
+                e.preventDefault();
+                var btn = document.getElementById('ai-submit-btn');
+                btn.disabled = true; btn.innerText = 'در حال تحلیل... ⏳';
+                
+                var cat = document.getElementById('ai_current_cat').value;
+                var sub = document.getElementById('ai_current_sub').value;
+                var subData = schema[cat].subtopics[sub];
+                var qCount = subData.questions ? subData.questions.length : 0;
+                
+                var formData = new FormData();
+                formData.append('action', 'ai_qa_submit');
+                formData.append('security', ai_qa_ajax.nonce);
+                formData.append('cat', cat);
+                formData.append('sub', sub);
+                
+                for(var i=1; i<=qCount; i++) {
+                    var f = document.getElementById('ai_q_' + i);
+                    if(f) formData.append('q' + i, f.value);
+                }
+
+                fetch(ai_qa_ajax.ajaxurl, { method: 'POST', body: formData })
+                .then(r => r.json())
+                .then(data => {
+                    btn.disabled = false; btn.innerText = 'ارسال به هوش مصنوعی ⚡';
+                    if(data.success) {
+                        formArea.classList.remove('active');
+                        chatContainer.classList.add('active');
+                        
+                        // ذخیره تاریخچه
+                        chatHistory = [
+                            {role: 'system', content: 'شما یک دستیار و مشاور ارشد حرفه‌ای برای مدیران کسب‌وکار در ایران هستید.'},
+                            {role: 'user', content: data.data.final_prompt},
+                            {role: 'assistant', content: data.data.answer}
+                        ];
+                        
+                        renderChat();
+                    } else {
+                        alert('خطا: ' + data.data);
+                    }
+                }).catch(e => { alert('خطای ارتباط با سرور.'); btn.disabled = false; btn.innerText = 'ارسال به هوش مصنوعی ⚡';});
+            };
+
+            // رندر کردن محیط چت
+            function renderChat() {
+                chatBox.innerHTML = '';
+                // رد کردن سیستم پرامپت و نمایش از ایندکس ۱
+                for(var i=1; i<chatHistory.length; i++) {
+                    var msg = chatHistory[i];
+                    var div = document.createElement('div');
+                    var isUser = msg.role === 'user';
+                    div.className = 'ai-msg ' + (isUser ? 'user' : 'bot');
+                    
+                    var contentHtml = msg.content.replace(/\\n/g, '<br/>');
+                    if(!isUser) {
+                        contentHtml += '<button class=\"ai-copy-btn\" onclick=\"navigator.clipboard.writeText(this.nextSibling.textContent); this.innerText=\'کپی شد!\'; setTimeout(()=>this.innerText=\'📋 کپی\',2000);\">📋 کپی</button><span style=\"display:none;\">' + msg.content + '</span>';
+                    }
+                    div.innerHTML = contentHtml;
+                    chatBox.appendChild(div);
+                }
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+
+            // ادامه چت
+            window.sendChatMessage = function() {
+                var text = chatInput.value.trim();
+                if(!text) return;
+                
+                chatHistory.push({role: 'user', content: text});
+                chatInput.value = '';
+                renderChat();
+                
+                var sendBtn = document.getElementById('ai-btn-send');
+                var loader = document.getElementById('ai-chat-loader');
+                sendBtn.style.display = 'none'; loader.style.display = 'block';
+
+                var formData = new FormData();
+                formData.append('action', 'ai_qa_chat_continue');
+                formData.append('security', ai_qa_ajax.nonce);
+                formData.append('messages', JSON.stringify(chatHistory));
+
+                fetch(ai_qa_ajax.ajaxurl, { method: 'POST', body: formData })
+                .then(r => r.json()).then(data => {
+                    sendBtn.style.display = 'block'; loader.style.display = 'none';
+                    if(data.success) {
+                        chatHistory.push({role: 'assistant', content: data.data.answer});
+                        renderChat();
+                    } else {
+                        alert('خطا: ' + data.data);
+                        chatHistory.pop(); renderChat();
+                    }
+                }).catch(e => {
+                    sendBtn.style.display = 'block'; loader.style.display = 'none';
+                    alert('خطای شبکه.'); chatHistory.pop(); renderChat();
+                });
+            };
+
+            // بهبود پرامپت
+            window.enhancePrompt = function() {
+                var text = chatInput.value.trim();
+                if(!text) { alert('ابتدا متنی برای بهبود بنویسید.'); return; }
+                
+                var enhanceBtn = document.getElementById('ai-btn-enhance');
+                enhanceBtn.innerText = '⏳...'; enhanceBtn.disabled = true;
+
+                var formData = new FormData();
+                formData.append('action', 'ai_qa_enhance_prompt');
+                formData.append('security', ai_qa_ajax.nonce);
+                formData.append('text', text);
+
+                fetch(ai_qa_ajax.ajaxurl, { method: 'POST', body: formData })
+                .then(r => r.json()).then(data => {
+                    enhanceBtn.innerHTML = '✨ بهبود متن با AI'; enhanceBtn.disabled = false;
+                    if(data.success) { chatInput.value = data.data.enhanced; }
+                    else { alert(data.data); }
+                });
+            };
+
+            renderSubtopics(activeCat);
+        });
+        ";
+        wp_add_inline_script( 'ai-qa-script', $script );
+        wp_localize_script( 'ai-qa-script', 'ai_qa_ajax', array(
+            'ajaxurl' => admin_url( 'admin-ajax.php' ),
+            'nonce'   => wp_create_nonce( 'ai_qa_nonce' )
+        ) );
+    }
+
+    public function render_frontend_form() {
+        if ( ! $this->has_user_purchased_plan() ) {
+            return '<div style="padding:20px;background:#fef2f2;border:1px solid #fecaca;border-radius:12px;color:#991b1b;text-align:center;" dir="rtl"><strong>دسترسی محدود:</strong> برای استفاده باید یکی از پلن‌های اشتراکی را تهیه کنید.</div>';
+        }
+        ob_start();
+        ?>
+        <div class="ai-dash-wrap" dir="rtl">
+            <div id="ai-tabs" class="ai-tabs"></div>
+            <div id="ai-subtopics-container" class="ai-subtopics active"></div>
+            <div id="ai-form-area" class="ai-form-area"><form id="ai-dynamic-form"></form></div>
+            
+            <!-- محیط چت -->
+            <div id="ai-chat-container" class="ai-chat-container">
+                <div style="background:#3b82f6; color:#fff; padding:15px; font-weight:bold; display:flex; justify-content:space-between;">
+                    <span>خروجی دستیار هوش مصنوعی</span>
+                </div>
+                <div id="ai-chat-box" class="ai-chat-box"></div>
+                <div class="ai-chat-controls">
+                    <button type="button" id="ai-btn-enhance" class="ai-action-btn ai-btn-enhance" onclick="enhancePrompt()">✨ بهبود متن با AI</button>
+                    <textarea id="ai-chat-input" rows="2" placeholder="ادامه مکالمه یا درخواست تغییرات..."></textarea>
+                    <button type="button" id="ai-btn-send" class="ai-action-btn ai-btn-send" onclick="sendChatMessage()">ارسال 📤</button>
+                    <div id="ai-chat-loader" class="loader"></div>
+                </div>
+            </div>
+        </div>
+        <?php
+        return ob_get_clean();
+    }
+
+    /**
+     * ارتباط با API (متد مشترک)
+     */
+    private function call_openai_api($messages, $max_tokens = 2000) {
+        $api_key = get_option($this->option_api_key);
+        if(empty($api_key)) return new WP_Error('no_key', 'کلید API تنظیم نشده است.');
+        
+        $api_url = get_option($this->option_api_url, 'https://api.metisai.ir/openai/v1/chat/completions');
+        $model = get_option($this->option_model, 'gpt-4o-mini');
+
+        $body = array('model' => $model, 'messages' => $messages, 'temperature' => 0.7, 'max_tokens' => $max_tokens);
+
+        $response = wp_remote_post( $api_url, array(
+            'body'    => wp_json_encode($body),
+            'timeout' => 90,
+            'headers' => array('Content-Type' => 'application/json', 'Authorization' => 'Bearer ' . $api_key),
+        ));
+
+        if ( is_wp_error( $response ) ) return $response;
+        
+        $data = json_decode( wp_remote_retrieve_body( $response ), true );
+        if ( isset( $data['choices'][0]['message']['content'] ) ) {
+            return $data['choices'][0]['message']['content'];
+        } else {
+            $err = isset($data['error']['message']) ? $data['error']['message'] : 'خطای ناشناخته API';
+            return new WP_Error('api_error', $err);
+        }
+    }
+
+    /**
+     * هندل کردن درخواست اولیه فرم
+     */
+    public function handle_ajax_submission() {
+        check_ajax_referer('ai_qa_nonce', 'security');
+        if ( ! $this->has_user_purchased_plan() ) wp_send_json_error('دسترسی مجاز نیست.');
+
+        $cat = sanitize_text_field($_POST['cat']);
+        $sub = sanitize_text_field($_POST['sub']);
+        
+        // اگر دستیار شخصی باشد
+        $master_prompt = '';
+        if($cat == 'custom') {
+            global $wpdb;
+            $ast_id = str_replace('ast_', '', $sub);
+            $ast = $wpdb->get_row($wpdb->prepare("SELECT master_prompt FROM {$wpdb->prefix}ai_qa_assistants WHERE id = %d", $ast_id));
+            if($ast) $master_prompt = $ast->master_prompt;
+        } else {
+            $schema = $this->get_app_schema();
+            $master_prompt = isset($schema[$cat]['subtopics'][$sub]['default_prompt']) ? $schema[$cat]['subtopics'][$sub]['default_prompt'] : '';
+        }
+
+        if(empty($master_prompt)) wp_send_json_error('پرامپت یافت نشد.');
+
+        for($i = 1; $i <= 5; $i++) {
+            $val = isset($_POST['q'.$i]) ? sanitize_textarea_field($_POST['q'.$i]) : '';
+            $master_prompt = str_replace('[q'.$i.']', $val, $master_prompt);
+        }
+
+        $messages = array(
+            array('role' => 'system', 'content' => 'شما یک دستیار و مشاور ارشد حرفه‌ای برای مدیران کسب‌وکار در ایران هستید.'),
+            array('role' => 'user', 'content' => $master_prompt)
+        );
+
+        $result = $this->call_openai_api($messages);
+        
+        if(is_wp_error($result)) wp_send_json_error($result->get_error_message());
+        
+        // لاگ در دیتابیس
+        global $wpdb;
+        $wpdb->insert("{$wpdb->prefix}ai_qa_logs", array('user_id' => get_current_user_id(), 'user_query' => $master_prompt, 'ai_response' => $result));
+
+        wp_send_json_success( array('answer' => $result, 'final_prompt' => $master_prompt) );
+    }
+
+    /**
+     * هندل کردن ادامه چت
+     */
+    public function handle_chat_continue() {
+        check_ajax_referer('ai_qa_nonce', 'security');
+        if ( ! $this->has_user_purchased_plan() ) wp_send_json_error('دسترسی مجاز نیست.');
+
+        $raw_messages = stripslashes($_POST['messages']);
+        $messages = json_decode($raw_messages, true);
+        
+        if(!is_array($messages)) wp_send_json_error('فرمت پیام نامعتبر است.');
+
+        $result = $this->call_openai_api($messages);
+        if(is_wp_error($result)) wp_send_json_error($result->get_error_message());
+
+        // ذخیره آخرین پرسش و پاسخ
+        global $wpdb;
+        $last_user_msg = end($messages)['content'];
+        $wpdb->insert("{$wpdb->prefix}ai_qa_logs", array('user_id' => get_current_user_id(), 'user_query' => $last_user_msg, 'ai_response' => $result));
+
+        wp_send_json_success( array('answer' => $result) );
+    }
+
+    /**
+     * هندل کردن دکمه بهبود پرامپت
+     */
+    public function handle_enhance_prompt() {
+        check_ajax_referer('ai_qa_nonce', 'security');
+        $text = sanitize_textarea_field($_POST['text']);
+        
+        $prompt = "متن زیر یک درخواست ساده از کاربر است. لطفاً آن را به یک پرامپت مهندسی شده، دقیق، واضح و با جزئیات برای گرفتن بهترین خروجی از هوش مصنوعی تبدیل کن. فقط متن اصلاح شده را برگردان و هیچ توضیح اضافه‌ای نده:\n\n" . $text;
+        
+        $messages = array(array('role' => 'user', 'content' => $prompt));
+        $result = $this->call_openai_api($messages, 500); // توکن کمتر برای بهبود
+        
+        if(is_wp_error($result)) wp_send_json_error($result->get_error_message());
+        wp_send_json_success( array('enhanced' => $result) );
+    }
+
+    /**
+     * ذخیره دستیار شخصی در دیتابیس
+     */
+    public function save_custom_assistant() {
+        check_ajax_referer('ai_qa_nonce', 'security');
+        if(!is_user_logged_in()) wp_send_json_error('باید لاگین باشید.');
+
+        global $wpdb;
+        $wpdb->insert("{$wpdb->prefix}ai_qa_assistants", array(
+            'user_id' => get_current_user_id(),
+            'title' => sanitize_text_field($_POST['title']),
+            'role_desc' => sanitize_text_field($_POST['desc']),
+            'questions' => sanitize_text_field($_POST['qs']),
+            'master_prompt' => sanitize_textarea_field($_POST['prompt'])
+        ));
+
+        wp_send_json_success('دستیار ساخته شد.');
+    }
+}
+new AI_QA_Plugin();
+?>
